@@ -18,8 +18,11 @@ import (
 )
 
 type Forwarder struct {
-	mu        sync.Mutex
-	dialer    net.Dialer
+	mu     sync.Mutex
+	dialer net.Dialer
+	// stopped is set under mu before Wait waits for the group, so Reconcile
+	// never starts goroutines on a group that is being waited on.
+	stopped   bool
 	groupCtx  context.Context
 	group     *errgroup.Group
 	lnCancels map[string]context.CancelFunc
@@ -39,14 +42,25 @@ func NewForwarder(ctx context.Context) *Forwarder {
 	return fwd
 }
 
+// Wait blocks until the forwarder's context is done and every listener and
+// connection it started has finished.
 func (f *Forwarder) Wait() error {
 	<-f.groupCtx.Done()
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
 	return f.group.Wait()
 }
 
+// Reconcile opens a listener for every rule that has none and closes the
+// listeners of rules no longer given. Once the forwarder's context is done it
+// does nothing.
 func (f *Forwarder) Reconcile(rules []Rule) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.stopped || f.groupCtx.Err() != nil {
+		return nil
+	}
 
 	slog.Default().Info("reconciling rules", "count", len(rules))
 

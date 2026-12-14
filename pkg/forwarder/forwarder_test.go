@@ -92,3 +92,26 @@ func TestForwarderListenErrorRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
+
+// TestForwarderReconcileDuringShutdown checks that a rule update arriving while
+// the forwarder shuts down neither races with Wait nor opens a listener. The
+// watcher can deliver one last update after its context is cancelled.
+func TestForwarderReconcileDuringShutdown(t *testing.T) {
+	for range 50 {
+		ctx, cancel := context.WithCancel(t.Context())
+		fwd := NewForwarder(ctx)
+		rule := Rule{Protocol: corev1.ProtocolTCP, Port: 0, Dest: "127.0.0.1:9"}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- fwd.Wait()
+		}()
+		cancel()
+		for range 10 {
+			require.NoError(t, fwd.Reconcile([]Rule{rule}))
+		}
+		require.NoError(t, <-done)
+		require.NoError(t, fwd.Reconcile([]Rule{rule}), "a rule update after shutdown should be ignored")
+		require.Empty(t, fwd.lnCancels, "no listener should be open after shutdown")
+	}
+}
