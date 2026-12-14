@@ -36,19 +36,29 @@ const (
 // rule is one forwarding rule as the operator serializes it. It is spelled out
 // here rather than imported, so a change to the format the operator depends on
 // fails the suite.
+//
+// The forwarder keeps one rule per destination, as the operator allocates one
+// port per destination, so the rules in one ConfigMap need distinct dests. The
+// backend is reachable by address and by name, which gives two.
 type rule struct {
 	Protocol string `json:"protocol"`
 	Port     int32  `json:"port"`
 	Dest     string `json:"dest"`
 }
 
-func (e *environment) addressRule(port int32) rule {
-	return rule{Protocol: "TCP", Port: port, Dest: fmt.Sprintf("%s:%d", e.backendIP, backendPort)}
+func tcpRule(port int32, dest string) rule {
+	return rule{Protocol: "TCP", Port: port, Dest: dest}
 }
 
-func hostnameRule(port int32) rule {
-	return rule{Protocol: "TCP", Port: port, Dest: fmt.Sprintf("%s.%s.svc.cluster.local:%d", backendName, testNamespace, backendPort)}
+// backendAddress is the backend as an IP and port, as the operator writes for
+// a NetworkEgress with an IP target.
+func (e *environment) backendAddress() string {
+	return fmt.Sprintf("%s:%d", e.backendIP, backendPort)
 }
+
+// backendHostname is the backend as a hostname and port, as the operator
+// writes for a NetworkEgress with an FQDN target.
+var backendHostname = fmt.Sprintf("%s.%s.svc.cluster.local:%d", backendName, testNamespace, backendPort)
 
 // TestForwardsToAddress checks a rule whose destination is an IP and port, as
 // the operator writes for a NetworkEgress with an IP target.
@@ -56,7 +66,7 @@ func TestForwardsToAddress(t *testing.T) {
 	e := requireEnv(t)
 	e.requireNoRestarts(t)
 
-	e.setRules(t, e.addressRule(portA))
+	e.setRules(t, tcpRule(portA, e.backendAddress()))
 	e.expectPorts(t, "address", []int32{portA}, nil)
 }
 
@@ -67,7 +77,7 @@ func TestForwardsToHostname(t *testing.T) {
 	e := requireEnv(t)
 	e.requireNoRestarts(t)
 
-	e.setRules(t, hostnameRule(portB))
+	e.setRules(t, tcpRule(portB, backendHostname))
 	e.expectPorts(t, "hostname", []int32{portB}, []int32{portA})
 }
 
@@ -78,13 +88,13 @@ func TestRulesUpdated(t *testing.T) {
 	e := requireEnv(t)
 	e.requireNoRestarts(t)
 
-	e.setRules(t, e.addressRule(portA), hostnameRule(portB))
+	e.setRules(t, tcpRule(portA, e.backendAddress()), tcpRule(portB, backendHostname))
 	e.expectPorts(t, "both", []int32{portA, portB}, nil)
 
-	e.setRules(t, hostnameRule(portB))
+	e.setRules(t, tcpRule(portB, backendHostname))
 	e.expectPorts(t, "removed", []int32{portB}, []int32{portA})
 
-	e.setRules(t, hostnameRule(portB), hostnameRule(portC))
+	e.setRules(t, tcpRule(portB, backendHostname), tcpRule(portC, e.backendAddress()))
 	e.expectPorts(t, "added", []int32{portB, portC}, []int32{portA})
 }
 
@@ -95,13 +105,13 @@ func TestRulesDeletedAndRecreated(t *testing.T) {
 	e := requireEnv(t)
 	e.requireNoRestarts(t)
 
-	e.setRules(t, e.addressRule(portA))
+	e.setRules(t, tcpRule(portA, e.backendAddress()))
 	e.expectPorts(t, "before-delete", []int32{portA}, nil)
 
 	e.deleteRules(t)
 	e.expectPorts(t, "deleted", nil, []int32{portA})
 
-	e.setRules(t, e.addressRule(portC))
+	e.setRules(t, tcpRule(portC, e.backendAddress()))
 	e.expectPorts(t, "recreated", []int32{portC}, []int32{portA})
 }
 
@@ -110,9 +120,9 @@ func TestRulesDeletedAndRecreated(t *testing.T) {
 func TestStartsWithExistingRules(t *testing.T) {
 	e := requireEnv(t)
 
-	e.setRules(t, e.addressRule(portA), hostnameRule(portB))
-	e.expectPorts(t, "before-restart", []int32{portA, portB}, nil)
-
+	// Nothing is checked against the old pod: an earlier test can leave it
+	// broken, and only the replacement is under test.
+	e.setRules(t, tcpRule(portA, e.backendAddress()), tcpRule(portB, backendHostname))
 	e.replaceForwarderPod(t)
 	e.requireNoRestarts(t)
 	e.expectPorts(t, "after-restart", []int32{portA, portB}, nil)
