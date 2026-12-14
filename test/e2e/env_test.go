@@ -40,6 +40,9 @@ const (
 	envArtifactsDir   = "NB_E2E_ARTIFACTS_DIR"
 
 	bootstrapTimeout = 10 * time.Minute
+	// cleanupTimeout bounds calls made after a check's own context may have
+	// expired, so a stalled API server cannot hold up the rest of the suite.
+	cleanupTimeout = 30 * time.Second
 
 	// checkAttempts and checkInterval bound how long a check pod retries: the
 	// forwarder applies a ConfigMap change asynchronously, through a watch.
@@ -163,7 +166,9 @@ func (e *environment) runCheck(ctx context.Context, name, script string) error {
 		return fmt.Errorf("create check pod %s: %w", name, err)
 	}
 	defer func() {
-		_ = pods.Delete(context.Background(), created.Name, metav1.DeleteOptions{})
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		_ = pods.Delete(ctx, created.Name, metav1.DeleteOptions{})
 	}()
 
 	timeout := checkAttempts*checkInterval + 2*time.Minute
@@ -179,8 +184,10 @@ func (e *environment) runCheck(ctx context.Context, name, script string) error {
 	if err == nil && phase == corev1.PodSucceeded {
 		return nil
 	}
+	logCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
 	return fmt.Errorf("%q never succeeded in pod %s (phase %q, %v); log:\n%s",
-		script, created.Name, phase, err, e.podLogTail(context.Background(), testNamespace, created.Name, "check", 20))
+		script, created.Name, phase, err, e.podLogTail(logCtx, testNamespace, created.Name, "check", 20))
 }
 
 func (e *environment) teardown() {

@@ -155,7 +155,9 @@ func (e *environment) expectPorts(t *testing.T, step string, open, closed []int3
 		checks = append(checks, fmt.Sprintf("wget -q -O - -T 5 http://%s:%d/ | grep -qx %s", ip, port, backendReply))
 	}
 	for _, port := range closed {
-		checks = append(checks, fmt.Sprintf("! wget -q -O /dev/null -T 5 http://%s:%d/", ip, port))
+		// A listener that accepts but never answers also fails wget, so only a
+		// refused connection counts as closed.
+		checks = append(checks, fmt.Sprintf("wget -q -O /dev/null -T 5 http://%s:%d/ 2>&1 | grep -q 'Connection refused'", ip, port))
 	}
 	name := "check-" + strings.ToLower(t.Name()) + "-" + step
 	name = strings.NewReplacer("/", "-", "_", "-").Replace(name)
@@ -218,6 +220,9 @@ func (e *environment) replaceForwarderPod(t *testing.T) {
 	require.NoError(t, err, "pod %s should go away", old)
 	_, err = e.forwarderPodIP(t.Context())
 	require.NoError(t, err)
+	// requireNoRestarts only compares against the count it starts from, so a
+	// crash before the replacement first became ready has to be caught here.
+	require.Zero(t, e.forwarderRestarts(t, t.Context()), "the replacement forwarder container should start without restarting")
 }
 
 func truncate(s string, n int) string {
