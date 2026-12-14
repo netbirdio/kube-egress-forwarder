@@ -124,7 +124,9 @@ func TestStartsWithExistingRules(t *testing.T) {
 	// broken, and only the replacement is under test.
 	e.setRules(t, tcpRule(portA, e.backendAddress()), tcpRule(portB, backendHostname))
 	e.replaceForwarderPod(t)
-	e.requireNoRestarts(t)
+	// Not requireNoRestarts: a fresh baseline would absorb a crash right after
+	// the replacement came up, and the replacement has to stay at zero.
+	e.requireRestartsAt(t, 0)
 	e.expectPorts(t, "after-restart", []int32{portA, portB}, nil)
 }
 
@@ -180,11 +182,17 @@ func (e *environment) expectPorts(t *testing.T, step string, open, closed []int3
 // comes back, so the forwarding checks alone would not notice.
 func (e *environment) requireNoRestarts(t *testing.T) {
 	t.Helper()
-	before := e.forwarderRestarts(t, t.Context())
+	e.requireRestartsAt(t, e.forwarderRestarts(t, t.Context()))
+}
+
+// requireRestartsAt fails the test unless the forwarder container's restart
+// count is want when the test ends.
+func (e *environment) requireRestartsAt(t *testing.T, want int32) {
+	t.Helper()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
 		defer cancel()
-		assert.EqualT(t, before, e.forwarderRestarts(t, ctx), "the forwarder container should not restart")
+		assert.EqualT(t, want, e.forwarderRestarts(t, ctx), "the forwarder container should not restart")
 	})
 }
 
