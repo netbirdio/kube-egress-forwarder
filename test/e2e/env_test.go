@@ -29,8 +29,10 @@ const (
 	defaultKindNodeImage = "ghcr.io/spegel-org/test-images/kind-node:v0.32.0-v1.37.0"
 
 	// toolsImage runs the backend and the checks: its BusyBox has httpd and
-	// wget, and the forwarder image has no shell.
-	toolsImage = "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+	// wget, and the forwarder image has no shell. It is pulled by the digest in
+	// toolsImagePinned and loaded into the nodes under this tag.
+	toolsImage       = "docker.io/library/busybox:1.37.0"
+	toolsImagePinned = toolsImage + "@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 
 	envForwarderImage = "IMG_REF"
 	envKindNodeImage  = "NB_E2E_KIND_NODE_IMAGE"
@@ -76,6 +78,9 @@ func bootstrap(ctx context.Context) (*environment, error) {
 
 	log.Print("e2e: creating the Kind cluster")
 	if err := env.createCluster(); err != nil {
+		return env, err
+	}
+	if err := tagPinned(ctx, toolsImagePinned, toolsImage); err != nil {
 		return env, err
 	}
 	if err := env.loadImages(ctx, forwarderImage, toolsImage); err != nil {
