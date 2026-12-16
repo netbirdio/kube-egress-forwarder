@@ -18,11 +18,27 @@ import (
 )
 
 type Forwarder struct {
-	mu        sync.Mutex
-	dialer    net.Dialer
+	mu     sync.Mutex
+	dialer net.Dialer
+	// stopped is set under mu before Wait waits for the group, so Reconcile
+	// never starts goroutines on a group that is being waited on.
+	stopped   bool
 	groupCtx  context.Context
 	group     *errgroup.Group
-	lnCancels map[string]context.CancelFunc
+	listeners map[string]listener
+}
+
+// listener is an open listener for one rule.
+type listener struct {
+	ln     net.Listener
+	cancel context.CancelFunc
+}
+
+// close stops the listener and its connections, and releases the port before
+// it returns, so the next rule can bind it at once.
+func (l listener) close() {
+	l.cancel()
+	_ = l.ln.Close()
 }
 
 func NewForwarder(ctx context.Context) *Forwarder {
@@ -34,26 +50,46 @@ func NewForwarder(ctx context.Context) *Forwarder {
 		dialer:    dialer,
 		groupCtx:  groupCtx,
 		group:     group,
-		lnCancels: map[string]context.CancelFunc{},
+		listeners: map[string]listener{},
 	}
 	return fwd
 }
 
+// Wait blocks until the forwarder's context is done and every listener and
+// connection it started has finished.
 func (f *Forwarder) Wait() error {
 	<-f.groupCtx.Done()
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
 	return f.group.Wait()
 }
 
+// Reconcile opens a listener for every rule that has none and closes the
+// listeners of rules no longer given. Once the forwarder's context is done it
+// does nothing.
 func (f *Forwarder) Reconcile(rules []Rule) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.stopped || f.groupCtx.Err() != nil {
+		return nil
+	}
 
 	slog.Default().Info("reconciling rules", "count", len(rules))
 
-	oldLnCancels := maps.Clone(f.lnCancels)
+	// Removed rules are closed first: a new rule may take the port one of them
+	// held.
+	removed := maps.Clone(f.listeners)
 	for _, rule := range rules {
-		delete(oldLnCancels, rule.String())
-		if _, ok := f.lnCancels[rule.String()]; ok {
+		delete(removed, rule.String())
+	}
+	for key, l := range removed {
+		l.close()
+		delete(f.listeners, key)
+	}
+
+	for _, rule := range rules {
+		if _, ok := f.listeners[rule.String()]; ok {
 			continue
 		}
 
@@ -64,10 +100,14 @@ func (f *Forwarder) Reconcile(rules []Rule) error {
 			lnCancel()
 			return err
 		}
-		f.lnCancels[rule.String()] = lnCancel
+		f.listeners[rule.String()] = listener{ln: ln, cancel: lnCancel}
 		f.group.Go(func() error {
 			<-lnCtx.Done()
-			return ln.Close()
+			// A removed rule's listener is already closed.
+			if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			return nil
 		})
 		f.group.Go(func() error {
 			wg := &sync.WaitGroup{}
@@ -88,11 +128,6 @@ func (f *Forwarder) Reconcile(rules []Rule) error {
 				})
 			}
 		})
-	}
-
-	for key, cancel := range oldLnCancels {
-		cancel()
-		delete(f.lnCancels, key)
 	}
 
 	return nil
