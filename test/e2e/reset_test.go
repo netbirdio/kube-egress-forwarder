@@ -5,18 +5,14 @@
 package e2e
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/go-openapi/testify/v2/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const resettingBackendPort = 9000
@@ -40,9 +36,9 @@ exec nc -lk -p %d -e /tmp/respond.sh
 // response ended. It retries only until the partial response arrives, as the
 // forwarder applies the rule asynchronously. How the response ends is final.
 const resetClientScript = `
-for i in $(seq 40); do
+for i in $(seq %d); do
   rm -f /tmp/body
-  out=$(wget -O /tmp/body -T 10 http://%s/ 2>&1)
+  out=$(wget -O /tmp/body -T 5 http://%s/ 2>&1)
   code=$?
   if [ "$(cat /tmp/body 2>/dev/null)" = partial ]; then
     echo "$out"
@@ -57,7 +53,7 @@ for i in $(seq 40); do
     echo "unexpected wget failure, exit code $code"
     exit 1
   fi
-  sleep 3
+  sleep %d
 done
 echo "never received the partial response: $out"
 exit 1
@@ -83,56 +79,10 @@ func TestDestinationResetReachesClient(t *testing.T) {
 	require.NoError(t, err)
 
 	addr := net.JoinHostPort(forwarderIP, strconv.Itoa(int(portA)))
-	client := e.startToolsPod(t, "reset-client", nil, fmt.Sprintf(resetClientScript, addr))
-	done := e.waitForPod(t, client, func(pod corev1.Pod) bool {
-		return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
-	})
+	client := e.startToolsPod(t, "reset-client", nil, fmt.Sprintf(resetClientScript, checkAttempts, addr, int(checkInterval.Seconds())))
+	done := e.waitForPod(t, client, podFinished)
 
 	output := e.podLogTail(t.Context(), testNamespace, client, "tools", 20)
 	t.Logf("client output:\n%s", output)
 	require.EqualT(t, corev1.PodSucceeded, done.Status.Phase, "the client should see the reset; client output:\n%s", output)
-}
-
-// startToolsPod starts a pod running script in the tools image, deletes it when
-// the test ends, and returns its name.
-func (e *environment) startToolsPod(t *testing.T, name string, readiness *corev1.Probe, script string) string {
-	t.Helper()
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{GenerateName: name + "-", Namespace: testNamespace},
-		Spec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever,
-			Containers: []corev1.Container{{
-				Name:            "tools",
-				Image:           toolsImage,
-				ImagePullPolicy: corev1.PullIfNotPresent,
-				Command:         []string{"sh", "-c", script},
-				ReadinessProbe:  readiness,
-			}},
-		},
-	}
-	pods := e.clientset.CoreV1().Pods(testNamespace)
-	created, err := pods.Create(t.Context(), pod, metav1.CreateOptions{})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		defer cancel()
-		_ = pods.Delete(ctx, created.Name, metav1.DeleteOptions{})
-	})
-	return created.Name
-}
-
-// waitForPod waits until done reports true for the named pod and returns the pod.
-func (e *environment) waitForPod(t *testing.T, name string, done func(corev1.Pod) bool) corev1.Pod {
-	t.Helper()
-	var pod corev1.Pod
-	err := wait.PollUntilContextTimeout(t.Context(), time.Second, readyTimeout, true, func(ctx context.Context) (bool, error) {
-		got, err := e.clientset.CoreV1().Pods(testNamespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return false, err
-		}
-		pod = *got
-		return done(pod), nil
-	})
-	require.NoError(t, err, "pod %s (phase %q)", name, pod.Status.Phase)
-	return pod
 }
