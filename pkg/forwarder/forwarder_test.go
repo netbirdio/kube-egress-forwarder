@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -333,6 +334,96 @@ func TestForwarderDestinationResetClosesClient(t *testing.T) {
 	// Checked while the client is still open: closing it first would end the
 	// client-to-destination copy on its own and hide a leak.
 	waitForGoroutines(t, baseline)
+}
+
+// TestForwarderResetIsNotCleanEOF checks that a connection reset on one side in the
+// middle of a stream reaches the other side as a reset. A clean EOF would make the
+// truncated stream look complete.
+func TestForwarderResetIsNotCleanEOF(t *testing.T) {
+	for _, resetBy := range []string{"destination", "client"} {
+		t.Run(resetBy, func(t *testing.T) {
+			backend, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = backend.Close() }()
+
+			client, err := net.Dial("tcp", startForwarder(t, backend.Addr().String()))
+			require.NoError(t, err)
+			defer func() { _ = client.Close() }()
+			require.NoError(t, backend.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+			destination, err := backend.Accept()
+			require.NoError(t, err)
+			defer func() { _ = destination.Close() }()
+
+			sender, receiver := destination, client
+			if resetBy == "client" {
+				sender, receiver = client, destination
+			}
+
+			// The reset is sent only after the partial data has arrived, so it
+			// cannot overtake the data.
+			_, err = sender.Write([]byte("partial"))
+			require.NoError(t, err)
+			require.NoError(t, receiver.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, err = io.ReadFull(receiver, make([]byte, len("partial")))
+			require.NoError(t, err)
+
+			// A zero linger turns Close into a reset (RST) instead of a clean FIN.
+			require.NoError(t, sender.(*net.TCPConn).SetLinger(0))
+			require.NoError(t, sender.Close())
+
+			_, err = receiver.Read(make([]byte, 1))
+			require.ErrorIs(t, err, syscall.ECONNRESET, "a reset mid-stream must not look like a clean end of stream")
+		})
+	}
+}
+
+// TestForwarderFailedWriteKeepsResponse checks that a write to the destination failing
+// does not reset the client: the client may still be reading a complete response, and a
+// reset would discard the part of it that has not been delivered yet.
+func TestForwarderFailedWriteKeepsResponse(t *testing.T) {
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = backend.Close() }()
+
+	// A small receive buffer keeps most of the response queued on the forwarder's side
+	// until the client reads it. It has to be set before connecting.
+	dialer := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+		var sockErr error
+		err := c.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+		})
+		return errors.Join(err, sockErr)
+	}}
+	client, err := dialer.DialContext(t.Context(), "tcp", startForwarder(t, backend.Addr().String()))
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+	require.NoError(t, backend.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	destination, err := backend.Accept()
+	require.NoError(t, err)
+	defer func() { _ = destination.Close() }()
+
+	// The destination sends its whole response and closes.
+	response := make([]byte, 256<<10)
+	require.NoError(t, destination.SetWriteDeadline(time.Now().Add(5*time.Second)))
+	_, err = destination.Write(response)
+	require.NoError(t, err)
+	require.NoError(t, destination.(*net.TCPConn).CloseWrite())
+	time.Sleep(700 * time.Millisecond)
+	require.NoError(t, destination.Close())
+
+	// The first byte makes the closed destination answer with a reset, and the second
+	// makes the forwarder's write fail.
+	_, err = client.Write([]byte("x"))
+	require.NoError(t, err)
+	time.Sleep(250 * time.Millisecond)
+	_, err = client.Write([]byte("x"))
+	require.NoError(t, err)
+	time.Sleep(400 * time.Millisecond)
+
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(15*time.Second)))
+	data, err := io.ReadAll(client)
+	require.NoError(t, err, "the client was reset while reading a complete response")
+	require.EqualT(t, len(response), len(data))
 }
 
 // TestForwarderReconcileDuringShutdown checks that a rule update arriving while

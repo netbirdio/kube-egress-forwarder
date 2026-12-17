@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -137,57 +139,93 @@ func (e *environment) createCluster() error {
 	return nil
 }
 
-// runCheck runs a shell command in a pod, from the tools image, until it
-// succeeds or checkAttempts run out, and returns the pod's log if it never does.
-func (e *environment) runCheck(ctx context.Context, name, script string) error {
+// createToolsPod creates a pod running script in the tools image and returns
+// its name.
+func (e *environment) createToolsPod(ctx context.Context, name string, readiness *corev1.Probe, script string) (string, error) {
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: name + "-",
-			Namespace:    testNamespace,
-		},
+		ObjectMeta: metav1.ObjectMeta{GenerateName: name + "-", Namespace: testNamespace},
 		Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever,
-			Containers: []corev1.Container{
-				{
-					Name:  "check",
-					Image: toolsImage,
-					// Loaded into the nodes rather than pulled.
-					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command: []string{"sh", "-c", fmt.Sprintf(
-						"for i in $(seq %d); do (%s) && exit 0; sleep %d; done; exit 1",
-						checkAttempts, script, int(checkInterval.Seconds()))},
-				},
-			},
+			Containers: []corev1.Container{{
+				Name:  "tools",
+				Image: toolsImage,
+				// Loaded into the nodes rather than pulled.
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Command:         []string{"sh", "-c", script},
+				ReadinessProbe:  readiness,
+			}},
 		},
 	}
-	pods := e.clientset.CoreV1().Pods(testNamespace)
-	created, err := pods.Create(ctx, pod, metav1.CreateOptions{})
+	created, err := e.clientset.CoreV1().Pods(testNamespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
-		return fmt.Errorf("create check pod %s: %w", name, err)
+		return "", fmt.Errorf("create pod %s: %w", name, err)
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		defer cancel()
-		_ = pods.Delete(ctx, created.Name, metav1.DeleteOptions{})
-	}()
+	return created.Name, nil
+}
 
-	timeout := checkAttempts*checkInterval + 2*time.Minute
-	var phase corev1.PodPhase
-	err = wait.PollUntilContextTimeout(ctx, 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
-		got, err := pods.Get(ctx, created.Name, metav1.GetOptions{})
+// deletePod deletes the named pod on a best-effort basis. It does not take a
+// context, as it runs after the caller's may have expired.
+func (e *environment) deletePod(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	_ = e.clientset.CoreV1().Pods(testNamespace).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+// pollPod waits until done reports true for the named pod. It returns the pod
+// as last seen, also on error.
+func (e *environment) pollPod(ctx context.Context, name string, timeout time.Duration, done func(corev1.Pod) bool) (corev1.Pod, error) {
+	var pod corev1.Pod
+	err := wait.PollUntilContextTimeout(ctx, time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		got, err := e.clientset.CoreV1().Pods(testNamespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
-		phase = got.Status.Phase
-		return phase == corev1.PodSucceeded || phase == corev1.PodFailed, nil
+		pod = *got
+		return done(pod), nil
 	})
-	if err == nil && phase == corev1.PodSucceeded {
+	return pod, err
+}
+
+func podFinished(pod corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
+// startToolsPod is createToolsPod for a pod that lives until the test ends.
+func (e *environment) startToolsPod(t *testing.T, name string, readiness *corev1.Probe, script string) string {
+	t.Helper()
+	pod, err := e.createToolsPod(t.Context(), name, readiness, script)
+	require.NoError(t, err)
+	t.Cleanup(func() { e.deletePod(pod) })
+	return pod
+}
+
+// waitForPod is pollPod with readyTimeout, failing the test on error.
+func (e *environment) waitForPod(t *testing.T, name string, done func(corev1.Pod) bool) corev1.Pod {
+	t.Helper()
+	pod, err := e.pollPod(t.Context(), name, readyTimeout, done)
+	require.NoError(t, err, "pod %s (phase %q)", name, pod.Status.Phase)
+	return pod
+}
+
+// runCheck runs a shell command in a pod, from the tools image, until it
+// succeeds or checkAttempts run out, and returns the pod's log if it never does.
+func (e *environment) runCheck(ctx context.Context, name, script string) error {
+	pod, err := e.createToolsPod(ctx, name, nil, fmt.Sprintf(
+		"for i in $(seq %d); do (%s) && exit 0; sleep %d; done; exit 1",
+		checkAttempts, script, int(checkInterval.Seconds())))
+	if err != nil {
+		return err
+	}
+	defer e.deletePod(pod)
+
+	done, err := e.pollPod(ctx, pod, checkAttempts*checkInterval+2*time.Minute, podFinished)
+	if err == nil && done.Status.Phase == corev1.PodSucceeded {
 		return nil
 	}
 	logCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	return fmt.Errorf("%q never succeeded in pod %s (phase %q, %v); log:\n%s",
-		script, created.Name, phase, err, e.podLogTail(logCtx, testNamespace, created.Name, "check", 20))
+		script, pod, done.Status.Phase, err, e.podLogTail(logCtx, testNamespace, pod, "tools", 20))
 }
 
 func (e *environment) teardown() {
