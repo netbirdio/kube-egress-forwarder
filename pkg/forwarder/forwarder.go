@@ -160,17 +160,18 @@ func (f *Forwarder) forwardConn(ctx context.Context, conn net.Conn, rule Rule) e
 
 // copyAndCloseWrite copies src to dst until EOF, then half-closes dst so that the peer
 // on that side sees the end of the stream as well. A failed copy is not the end of the
-// stream, so both connections are set to reset on close instead, otherwise a truncated
-// stream would look complete to the peer. net.ErrClosed means that this side closed the
-// connection itself.
+// stream, so dst is set to reset on close instead, otherwise a truncated stream would
+// look complete to it. src is left alone: the stream in the other direction may be
+// complete, and a reset would discard what has not been delivered to src yet.
+// net.ErrClosed means that this side closed the connection itself.
 //
 // This is best effort: Linux reports a reset to only one syscall, so if a write in the
 // other direction gets the error, this copy sees a plain EOF.
 func copyAndCloseWrite(dst, src net.Conn) error {
 	if _, err := io.Copy(dst, src); err != nil {
-		if !errors.Is(err, net.ErrClosed) {
-			resetOnClose(dst)
-			resetOnClose(src)
+		if tcp, ok := dst.(*net.TCPConn); ok && !errors.Is(err, net.ErrClosed) {
+			// Close will send an RST instead of a FIN.
+			_ = tcp.SetLinger(0)
 		}
 		return err
 	}
@@ -178,11 +179,4 @@ func copyAndCloseWrite(dst, src net.Conn) error {
 		_ = cw.CloseWrite()
 	}
 	return nil
-}
-
-// resetOnClose makes closing conn send a TCP reset (RST) instead of a FIN.
-func resetOnClose(conn net.Conn) {
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		_ = tcp.SetLinger(0)
-	}
 }
