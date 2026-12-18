@@ -8,8 +8,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	apimachinerywatch "k8s.io/apimachinery/pkg/watch"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
@@ -28,18 +28,6 @@ import (
 func Watch(ctx context.Context, fwd *forwarder.Forwarder, kubeClient kubernetes.Interface, cmName, cmNamespace string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	fieldSelector := fmt.Sprintf("metadata.name=%s", cmName)
-	lw := &cache.ListWatch{
-		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
-			options.FieldSelector = fieldSelector
-			return kubeClient.CoreV1().ConfigMaps(cmNamespace).List(ctx, options)
-		},
-		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (apimachinerywatch.Interface, error) {
-			options.FieldSelector = fieldSelector
-			return kubeClient.CoreV1().ConfigMaps(cmNamespace).Watch(ctx, options)
-		},
-	}
 
 	// The informer calls the handler from one goroutine, so rule updates are
 	// applied in order. The first error stops the watch.
@@ -67,23 +55,22 @@ func Watch(ctx context.Context, fwd *forwarder.Forwarder, kubeClient kubernetes.
 		report(fwd.Reconcile(ruleMgr.AllRules()))
 	}
 
-	_, controller := cache.NewInformerWithOptions(cache.InformerOptions{
-		// The wrapper tells the reflector when the client cannot stream the
-		// initial list, as fake clients cannot, so it lists instead of waiting
-		// for initial events that never come.
-		ListerWatcher: cache.ToListWatcherWithWatchListSemantics(lw, kubeClient),
-		ObjectType:    &corev1.ConfigMap{},
-		Handler: cache.ResourceEventHandlerFuncs{
-			AddFunc: apply,
-			UpdateFunc: func(_, obj any) {
-				apply(obj)
-			},
-			DeleteFunc: func(any) {
-				report(fwd.Reconcile(nil))
-			},
+	informer := v1.NewFilteredConfigMapInformer(kubeClient, cmNamespace, 0, nil,
+		func(options *metav1.ListOptions) {
+			options.FieldSelector = fields.OneTermEqualSelector("metadata.name", cmName).String()
+		})
+	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: apply,
+		UpdateFunc: func(_, obj any) {
+			apply(obj)
 		},
-	})
-	controller.RunWithContext(ctx)
+		DeleteFunc: func(any) {
+			report(fwd.Reconcile(nil))
+		},
+	}); err != nil {
+		return fmt.Errorf("watch ConfigMap %s/%s: %w", cmNamespace, cmName, err)
+	}
+	informer.RunWithContext(ctx)
 
 	select {
 	case err := <-errCh:
