@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.5
 
 require (
-	github.com/go-openapi/testify/v2 v2.8.2
+	github.com/go-openapi/testify/v2 v2.9.0
 	golang.org/x/sync v0.25.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
