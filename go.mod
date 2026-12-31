@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/go-openapi/testify/v2 v2.9.0
+	github.com/go-openapi/testify/v2 v2.9.1
 	golang.org/x/sync v0.25.0
 	k8s.io/api v0.38.0
 	k8s.io/apimachinery v0.38.0
